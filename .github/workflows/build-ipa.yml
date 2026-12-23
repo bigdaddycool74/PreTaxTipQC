@@ -105,6 +105,7 @@ jobs:
           fi
 
           CLEAN_SECRET_PATH=$(echo "$REPO_SECRET_PATH" | sed -E 's#^/+##; s#/+$##; s#^[[:space:]]+##; s#[[:space:]]+$##')
+          export CLEAN_SECRET_PATH
           echo "CLEAN_SECRET_PATH=$CLEAN_SECRET_PATH" >> "$GITHUB_ENV"
           if [ -n "$VPS_HOST" ] && [ -n "$VPS_USER" ] && [ -n "$VPS_SSH_KEY" ]; then
             echo "deploy_ready=true" >> "$GITHUB_OUTPUT"
