@@ -1,0 +1,203 @@
+name: Build and Deploy IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  APP_NAME: PreTaxTipQC
+  BUNDLE_ID: com.bigdaddycool74.PreTaxTipQC
+  SCHEME: PreTaxTipQC
+  PROJECT: PreTaxTipQC.xcodeproj
+
+jobs:
+  build-ipa:
+    name: Build Unsigned IPA & Deploy to FlareStore
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Read app version metadata
+        id: version
+        run: |
+          SHORT_VER=$(grep -E '^\s*MARKETING_VERSION:' project.yml | head -n1 | sed -E 's/.*:\s*"?([^"]+)"?.*/\1/' | tr -d '[:space:]')
+          BUILD_NUM=$(grep -E '^\s*CURRENT_PROJECT_VERSION:' project.yml | head -n1 | sed -E 's/.*:\s*"?([^"]+)"?.*/\1/' | tr -d '[:space:]')
+          COMMIT_MSG=$(git log -1 --pretty=%B | tr '\r' ' ')
+          if [ -z "$SHORT_VER" ]; then SHORT_VER="0.0.1"; fi
+          if [ -z "$BUILD_NUM" ]; then BUILD_NUM="1"; fi
+          echo "SHORT_VER=$SHORT_VER" >> "$GITHUB_OUTPUT"
+          echo "BUILD_NUM=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+          echo "SHORT_VER=$SHORT_VER" >> "$GITHUB_ENV"
+          echo "BUILD_NUM=$BUILD_NUM" >> "$GITHUB_ENV"
+          {
+            echo "RELEASE_NOTES<<EOF"
+            echo "$COMMIT_MSG"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Build iOS Release (unsigned)
+        run: |
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "generic/platform=iOS" \
+            -configuration Release \
+            SYMROOT="$GITHUB_WORKSPACE/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Ad-hoc sign and package IPA
+        run: |
+          APP_PATH="$GITHUB_WORKSPACE/build/Release-iphoneos/${APP_NAME}.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built app not found at $APP_PATH"
+            find "$GITHUB_WORKSPACE/build" -maxdepth 3 -ls
+            exit 1
+          fi
+
+          rm -rf "$GITHUB_WORKSPACE/Payload" "$GITHUB_WORKSPACE/${APP_NAME}.ipa"
+          mkdir -p "$GITHUB_WORKSPACE/Payload"
+          cp -R "$APP_PATH" "$GITHUB_WORKSPACE/Payload/${APP_NAME}.app"
+
+          codesign --force --sign - --timestamp=none "$GITHUB_WORKSPACE/Payload/${APP_NAME}.app"
+          zip -r -9 "$GITHUB_WORKSPACE/${APP_NAME}.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/${APP_NAME}.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-${{ env.SHORT_VER }}
+          path: ${{ env.APP_NAME }}.ipa
+          retention-days: 30
+
+      - name: Prepare FlareStore deployment staging
+        id: stage
+        env:
+          REPO_SECRET_PATH: ${{ secrets.REPO_SECRET_PATH }}
+        run: |
+          if [ -z "$REPO_SECRET_PATH" ]; then
+            echo "REPO_SECRET_PATH secret not set; skipping VPS staging."
+            echo "deploy_ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CLEAN_SECRET_PATH=$(echo "$REPO_SECRET_PATH" | sed -E 's#^/+##; s#/+$##; s#^[[:space:]]+##; s#[[:space:]]+$##')
+          echo "CLEAN_SECRET_PATH=$CLEAN_SECRET_PATH" >> "$GITHUB_ENV"
+          echo "deploy_ready=true" >> "$GITHUB_OUTPUT"
+
+          STAGE_DIR="$GITHUB_WORKSPACE/vps-deploy"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/ipas"
+
+          IPA_NAME="${APP_NAME}-${SHORT_VER}.ipa"
+          cp "$GITHUB_WORKSPACE/${APP_NAME}.ipa" "$STAGE_DIR/ipas/${IPA_NAME}"
+          IPA_SIZE=$(wc -c < "$STAGE_DIR/ipas/${IPA_NAME}" | tr -d '[:space:]')
+          export IPA_NAME IPA_SIZE
+
+          ICON_SRC="$GITHUB_WORKSPACE/PreTaxTipQC/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          if [ -f "$ICON_SRC" ]; then
+            cp "$ICON_SRC" "$STAGE_DIR/icon.png"
+            HAS_ICON="true"
+          else
+            HAS_ICON="false"
+          fi
+          export HAS_ICON
+
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+
+          app_name = os.environ["APP_NAME"]
+          bundle_id = os.environ["BUNDLE_ID"]
+          short_ver = os.environ["SHORT_VER"]
+          build_num = os.environ["BUILD_NUM"]
+          ipa_name = os.environ["IPA_NAME"]
+          ipa_size = int(os.environ["IPA_SIZE"])
+          clean_path = os.environ["CLEAN_SECRET_PATH"]
+          has_icon = os.environ["HAS_ICON"] == "true"
+          release_notes = os.environ.get("RELEASE_NOTES", f"{app_name} {short_ver}").strip()
+
+          base_url = f"https://repo.bigdaddycool74.duckdns.org/{clean_path}"
+          now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          app_entry = {
+              "name": app_name,
+              "bundleIdentifier": bundle_id,
+              "developerName": "bigdaddycool74",
+              "subtitle": "Quebec pre-tax tip calculator (GST 5% + QST 9.975%)",
+              "localizedDescription": (
+                  "Calculate tips on the pre-tax subtotal in Quebec with non-compounded "
+                  "GST (5%) and QST (9.975%). Includes Reverse Total mode, rounding options, "
+                  "1-8 person split, POS-terminal equivalent % badge, and AMOLED dark theme."
+              ),
+              "tintColor": "10B886",
+              "category": "utilities",
+              "versions": [
+                  {
+                      "version": short_ver,
+                      "buildVersion": build_num,
+                      "date": now_iso,
+                      "localizedDescription": release_notes,
+                      "downloadURL": f"{base_url}/ipas/{ipa_name}",
+                      "size": ipa_size,
+                      "minOSVersion": "17.0",
+                  }
+              ],
+          }
+
+          if has_icon:
+              app_entry["iconURL"] = f"{base_url}/icon.png"
+
+          repo = {
+              "name": f"{app_name} FlareStore Repo",
+              "subtitle": "Personal iOS releases for PreTaxTipQC",
+              "identifier": f"{bundle_id}.repo",
+              "sourceURL": f"{base_url}/repo.json",
+              "website": "https://github.com/bigdaddycool74/PreTaxTipQC",
+              "apps": [app_entry],
+          }
+
+          if has_icon:
+              repo["iconURL"] = f"{base_url}/icon.png"
+
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "vps-deploy", "repo.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(repo, f, indent=2)
+              f.write("\n")
+          PY
+
+          cat "$STAGE_DIR/repo.json"
+          ls -la "$STAGE_DIR" "$STAGE_DIR/ipas"
+
+      - name: Deploy staged files to FlareStore VPS
+        if: steps.stage.outputs.deploy_ready == 'true' && secrets.VPS_HOST != '' && secrets.VPS_USER != '' && secrets.VPS_SSH_KEY != ''
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          source: "vps-deploy/*"
+          strip_components: 1
+          target: "/opt/flarestore-repo/${{ env.CLEAN_SECRET_PATH }}"
