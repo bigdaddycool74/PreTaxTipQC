@@ -104,7 +104,11 @@ jobs:
             exit 0
           fi
 
-          CLEAN_SECRET_PATH=$(echo "$REPO_SECRET_PATH" | sed -E 's#^/+##; s#/+$##; s#^[[:space:]]+##; s#[[:space:]]+$##')
+          CLEAN_SECRET_PATH=$(echo "$REPO_SECRET_PATH" | sed -E 's#^[[:space:]]+##; s#[[:space:]]+$##; s#^/+##; s#^opt/flarestore-repo/+##; s#^/+##; s#/+$##')
+          if [ -z "$CLEAN_SECRET_PATH" ]; then
+            echo "ERROR: REPO_SECRET_PATH is empty after normalization."
+            exit 1
+          fi
           export CLEAN_SECRET_PATH
           echo "CLEAN_SECRET_PATH=$CLEAN_SECRET_PATH" >> "$GITHUB_ENV"
           if [ -n "$VPS_HOST" ] && [ -n "$VPS_USER" ] && [ -n "$VPS_SSH_KEY" ]; then
