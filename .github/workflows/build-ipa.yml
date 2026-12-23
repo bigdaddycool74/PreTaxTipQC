@@ -94,6 +94,9 @@ jobs:
         id: stage
         env:
           REPO_SECRET_PATH: ${{ secrets.REPO_SECRET_PATH }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
         run: |
           if [ -z "$REPO_SECRET_PATH" ]; then
             echo "REPO_SECRET_PATH secret not set; skipping VPS staging."
@@ -103,7 +106,12 @@ jobs:
 
           CLEAN_SECRET_PATH=$(echo "$REPO_SECRET_PATH" | sed -E 's#^/+##; s#/+$##; s#^[[:space:]]+##; s#[[:space:]]+$##')
           echo "CLEAN_SECRET_PATH=$CLEAN_SECRET_PATH" >> "$GITHUB_ENV"
-          echo "deploy_ready=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$VPS_HOST" ] && [ -n "$VPS_USER" ] && [ -n "$VPS_SSH_KEY" ]; then
+            echo "deploy_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "One or more VPS secrets (VPS_HOST, VPS_USER, VPS_SSH_KEY) not set; staging only, skipping SCP deploy."
+            echo "deploy_ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
           STAGE_DIR="$GITHUB_WORKSPACE/vps-deploy"
           rm -rf "$STAGE_DIR"
@@ -191,7 +199,7 @@ jobs:
           ls -la "$STAGE_DIR" "$STAGE_DIR/ipas"
 
       - name: Deploy staged files to FlareStore VPS
-        if: steps.stage.outputs.deploy_ready == 'true' && secrets.VPS_HOST != '' && secrets.VPS_USER != '' && secrets.VPS_SSH_KEY != ''
+        if: steps.stage.outputs.deploy_ready == 'true'
         uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
